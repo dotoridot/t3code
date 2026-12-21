@@ -97,13 +97,19 @@ const trackedWorkspace = {
   extraRoots: ["/elsewhere/docs"],
 };
 
-const layerWorkspaceFoldersTest = (onLookup?: () => void) =>
+const layerWorkspaceFoldersTest = (onLookup?: () => void, extra?: string) =>
   Layer.succeed(
     WorkspaceFolders.WorkspaceFolders,
     WorkspaceFolders.WorkspaceFolders.of({
       forThread(input) {
         onLookup?.();
-        return Effect.succeed(input.worktreePath === null ? trackedWorkspace : noWorkspace);
+        return Effect.succeed(
+          extra
+            ? { ...trackedWorkspace, extraRoots: [extra] }
+            : input.worktreePath === null
+              ? trackedWorkspace
+              : noWorkspace,
+        );
       },
       submodules: () => Effect.succeed([]),
       list: () => Effect.succeed({ folders: [] }),
@@ -312,7 +318,7 @@ it.effect(
       const policy = yield* RuntimePolicy.RuntimePolicyV2;
       const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
       const turn = yield* policy.resolve({ thread, modelSelection });
-      assert.equal(turn.cwd, "/state");
+      assert.equal(turn.cwd, process.cwd());
       const denied = yield* policy
         .resolve({
           thread,
@@ -347,8 +353,30 @@ it.effect(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromUnknown({
           T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
-          T3CODE_COORDINATOR_STATE_DIR: "/state",
+          T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
         }),
       ),
     ),
+);
+
+it.effect("refuses an additional workspace folder as coordinator state", () =>
+  Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+    const error = yield* policy.resolve({ thread, modelSelection }).pipe(Effect.flip);
+    assert.equal(error._tag, "RuntimePolicyResolveError");
+  }).pipe(
+    Effect.provide(
+      layerWithPolicy(undefined, {
+        workspaceFolders: layerWorkspaceFoldersTest(undefined, process.cwd() + "/tracked"),
+      }),
+    ),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromUnknown({
+        T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
+        T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
+      }),
+    ),
+  ),
 );

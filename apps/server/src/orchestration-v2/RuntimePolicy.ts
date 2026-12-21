@@ -8,6 +8,8 @@ import {
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as FileSystem from "effect/FileSystem";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -194,24 +196,54 @@ export const layerFromProjectStore: Layer.Layer<
         if (input.includeWorkspace === false)
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
         if (Option.isSome(coordinator) && coordinator.value === input.thread.id) {
+          const denied = new RuntimePolicyResolveError({
+            projectId: input.thread.projectId,
+            providerInstanceId: input.modelSelection.instanceId,
+            cause: "A coordinator requires Codex and a separate absolute state directory.",
+          });
           if (
             instance?.driverKind !== "codex" ||
             Option.isNone(stateDirectory) ||
-            !stateDirectory.value.startsWith("/") ||
-            stateDirectory.value
-              .split("/")
-              .slice(1)
-              .some((part) => !part || part === "." || part === "..") ||
-            cwd === stateDirectory.value ||
-            cwd.startsWith(stateDirectory.value + "/") ||
-            stateDirectory.value.startsWith(cwd + "/")
+            !stateDirectory.value.startsWith("/")
           ) {
-            return yield* new RuntimePolicyResolveError({
-              projectId: input.thread.projectId,
-              providerInstanceId: input.modelSelection.instanceId,
-              cause: "A coordinator requires Codex and a separate absolute state directory.",
-            });
+            return yield* denied;
           }
+          const workspace = yield* workspaceFolders
+            .forThread({
+              projectId: input.thread.projectId,
+              worktreePath: input.thread.worktreePath,
+            })
+            .pipe(Effect.mapError(() => denied));
+          const project = yield* projects
+            .get(input.thread.projectId)
+            .pipe(Effect.mapError(() => denied));
+          if (Option.isNone(project)) return yield* denied;
+          const roots = new Set([
+            cwd,
+            project.value.workspaceRoot,
+            ...workspace.extraRoots,
+            ...workspace.folders.flatMap((folder) => [
+              folder.path,
+              folder.repositoryPath ?? folder.path,
+            ]),
+          ]);
+          const statePath = stateDirectory.value;
+          const overlap = yield* Effect.gen(function* () {
+            const fs = yield* FileSystem.FileSystem;
+            const state = yield* fs.realPath(statePath);
+            if (state !== statePath || state === "/") return true;
+            const inside = (a: string, b: string) =>
+              a === b || a.startsWith(b.endsWith("/") ? b : b + "/");
+            for (const root of roots) {
+              const path = (yield* fs.exists(root)) ? yield* fs.realPath(root) : root;
+              if (inside(path, state) || inside(state, path)) return true;
+            }
+            return false;
+          }).pipe(
+            Effect.provide(NodeFileSystem.layer),
+            Effect.mapError(() => denied),
+          );
+          if (overlap) return yield* denied;
           // Codex always grants its cwd and workspace extraRoots to workspaceWrite.
           // Keep checkpoint lookup on the project, but give the coordinator only its state directory.
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
