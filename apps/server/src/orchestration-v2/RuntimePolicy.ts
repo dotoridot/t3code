@@ -8,6 +8,7 @@ import {
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -139,6 +140,12 @@ export const layerFromProjectStore: Layer.Layer<
 > = Layer.effect(
   RuntimePolicyV2,
   Effect.gen(function* () {
+    const coordinator = yield* Config.option(Config.String("T3CODE_COORDINATOR_THREAD_ID")).pipe(
+      Effect.orDie,
+    );
+    const stateDirectory = yield* Config.option(Config.String("T3CODE_COORDINATOR_STATE_DIR")).pipe(
+      Effect.orDie,
+    );
     const projects = yield* ProjectStore.ProjectStoreV2;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
@@ -186,6 +193,42 @@ export const layerFromProjectStore: Layer.Layer<
         };
         if (input.includeWorkspace === false)
           return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
+        if (Option.isSome(coordinator) && coordinator.value === input.thread.id) {
+          if (
+            instance?.driverKind !== "codex" ||
+            Option.isNone(stateDirectory) ||
+            !stateDirectory.value.startsWith("/") ||
+            stateDirectory.value
+              .split("/")
+              .slice(1)
+              .some((part) => !part || part === "." || part === "..") ||
+            cwd === stateDirectory.value ||
+            cwd.startsWith(stateDirectory.value + "/") ||
+            stateDirectory.value.startsWith(cwd + "/")
+          ) {
+            return yield* new RuntimePolicyResolveError({
+              projectId: input.thread.projectId,
+              providerInstanceId: input.modelSelection.instanceId,
+              cause: "A coordinator requires Codex and a separate absolute state directory.",
+            });
+          }
+          // Codex always grants its cwd and workspace extraRoots to workspaceWrite.
+          // Keep checkpoint lookup on the project, but give the coordinator only its state directory.
+          return ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+            ...policy,
+            cwd: stateDirectory.value,
+            sandboxPolicy:
+              policy.runtimeMode === "full-access"
+                ? {
+                    type: "workspaceWrite",
+                    networkAccess: true,
+                    excludeTmpdirEnvVar: true,
+                    excludeSlashTmp: true,
+                  }
+                : { type: "readOnly" },
+            approvalPolicy: "never",
+          });
+        }
         // The turn can still run in its own cwd, as a single-folder thread does.
         const workspace = yield* workspaceFolders
           .forThread({
