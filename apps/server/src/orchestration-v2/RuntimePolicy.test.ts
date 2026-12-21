@@ -380,3 +380,30 @@ it.effect("refuses an additional workspace folder as coordinator state", () =>
     ),
   ),
 );
+
+it.effect.each(["", "/tracked"])(
+  "rejects coordinator state covering a tracked folder in a plain worktree: %s",
+  (suffix) =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const thread = makeThread({
+        now: yield* DateTime.now,
+        worktreePath: "/worktrees/ordinary",
+      });
+      const error = yield* policy.resolve({ thread, modelSelection }).pipe(Effect.flip);
+      assert.equal(error._tag, "RuntimePolicyResolveError");
+    }).pipe(
+      Effect.provide(
+        layerWithPolicy(undefined, {
+          trackedFolders: [{ name: "external", path: process.cwd() + suffix }],
+        }),
+      ),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
+          T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
+        }),
+      ),
+    ),
+);

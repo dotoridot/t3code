@@ -221,6 +221,7 @@ export const layerFromProjectStore: Layer.Layer<
           const roots = new Set([
             cwd,
             project.value.workspaceRoot,
+            ...project.value.trackedFolders.map((folder) => folder.path),
             ...workspace.extraRoots,
             ...workspace.folders.flatMap((folder) => [
               folder.path,
