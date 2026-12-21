@@ -13,6 +13,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -79,6 +80,7 @@ const supportedRuntimeModesByInstance = new Map<ProviderInstanceId, ReadonlyArra
 ]);
 const providerInstanceFor = (instanceId: ProviderInstanceId) =>
   ({
+    driverKind: instanceId === providerInstanceId ? "codex" : "antigravity",
     snapshot: {
       getSnapshot: Effect.succeed({
         supportedRuntimeModes: supportedRuntimeModesByInstance.get(instanceId),
@@ -95,13 +97,19 @@ const trackedWorkspace = {
   extraRoots: ["/elsewhere/docs"],
 };
 
-const layerWorkspaceFoldersTest = (onLookup?: () => void) =>
+const layerWorkspaceFoldersTest = (onLookup?: () => void, extra?: string) =>
   Layer.succeed(
     WorkspaceFolders.WorkspaceFolders,
     WorkspaceFolders.WorkspaceFolders.of({
       forThread(input) {
         onLookup?.();
-        return Effect.succeed(input.worktreePath === null ? trackedWorkspace : noWorkspace);
+        return Effect.succeed(
+          extra
+            ? { ...trackedWorkspace, extraRoots: [extra] }
+            : input.worktreePath === null
+              ? trackedWorkspace
+              : noWorkspace,
+        );
       },
       submodules: () => Effect.succeed([]),
       list: () => Effect.succeed({ folders: [] }),
@@ -302,3 +310,100 @@ it.layer(
     }),
   );
 });
+
+it.effect(
+  "isolates only the selected coordinator turn without moving its checkpoint or children",
+  () =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+      const turn = yield* policy.resolve({ thread, modelSelection });
+      assert.equal(turn.cwd, process.cwd());
+      const denied = yield* policy
+        .resolve({
+          thread,
+          modelSelection: { ...modelSelection, instanceId: antigravityInstanceId },
+        })
+        .pipe(Effect.flip);
+      assert.equal(denied._tag, "RuntimePolicyResolveError");
+      assert.isUndefined(turn.workspace);
+      assert.equal(turn.approvalPolicy, "never");
+      assert.deepEqual(turn.sandboxPolicy, {
+        type: "workspaceWrite",
+        networkAccess: true,
+        excludeTmpdirEnvVar: true,
+        excludeSlashTmp: true,
+      });
+      const checkpoint = yield* policy.resolve({ thread, modelSelection, includeWorkspace: false });
+      assert.equal(checkpoint.cwd, "/project-root");
+      const child = yield* policy.resolve({
+        thread: { ...thread, id: ThreadId.make("child") },
+        modelSelection,
+      });
+      assert.deepEqual(child.workspace, trackedWorkspace);
+      assert.isUndefined(child.sandboxPolicy);
+      const restricted = yield* policy.resolve({
+        thread: { ...thread, runtimeMode: "approval-required" },
+        modelSelection,
+      });
+      assert.deepEqual(restricted.sandboxPolicy, { type: "readOnly" });
+    }).pipe(
+      Effect.provide(layerWithPolicy(undefined)),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
+          T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
+        }),
+      ),
+    ),
+);
+
+it.effect("refuses an additional workspace folder as coordinator state", () =>
+  Effect.gen(function* () {
+    const policy = yield* RuntimePolicy.RuntimePolicyV2;
+    const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+    const error = yield* policy.resolve({ thread, modelSelection }).pipe(Effect.flip);
+    assert.equal(error._tag, "RuntimePolicyResolveError");
+  }).pipe(
+    Effect.provide(
+      layerWithPolicy(undefined, {
+        workspaceFolders: layerWorkspaceFoldersTest(undefined, process.cwd() + "/tracked"),
+      }),
+    ),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromUnknown({
+        T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
+        T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
+      }),
+    ),
+  ),
+);
+
+it.effect.each(["", "/tracked"])(
+  "rejects coordinator state covering a tracked folder in a plain worktree: %s",
+  (suffix) =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const thread = makeThread({
+        now: yield* DateTime.now,
+        worktreePath: "/worktrees/ordinary",
+      });
+      const error = yield* policy.resolve({ thread, modelSelection }).pipe(Effect.flip);
+      assert.equal(error._tag, "RuntimePolicyResolveError");
+    }).pipe(
+      Effect.provide(
+        layerWithPolicy(undefined, {
+          trackedFolders: [{ name: "external", path: process.cwd() + suffix }],
+        }),
+      ),
+      Effect.provideService(
+        ConfigProvider.ConfigProvider,
+        ConfigProvider.fromUnknown({
+          T3CODE_COORDINATOR_THREAD_ID: "thread:runtime-policy",
+          T3CODE_COORDINATOR_STATE_DIR: process.cwd(),
+        }),
+      ),
+    ),
+);
